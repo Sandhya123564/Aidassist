@@ -1,16 +1,22 @@
-from rag_service import search_documents
-from local_rag import ask_local_rag
-from fastapi import FastAPI, APIRouter, HTTPException, status, Header, Depends
-from fastapi.responses import Response
-from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-import os
-import logging
+
+from copy import deepcopy
 from pathlib import Path
 from datetime import datetime, timezone
-import uuid
 from typing import Optional
+import uuid
+import os
+import logging
+
+from fastapi import (
+    FastAPI, APIRouter, HTTPException,
+    status, Header, Depends
+)
+from fastapi.responses import Response
+from starlette.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
+
+from dotenv import load_dotenv
+from motor.motor_asyncio import AsyncIOMotorClient
 
 from models import (
     UserCreate, UserLogin, UserResponse, TokenResponse, User,
@@ -20,85 +26,140 @@ from models import (
     TroubleshootingSession, StepResponse, StepUpdate,
     SupportSummaryRequest, Step
 )
-from auth import get_password_hash, verify_password, create_access_token, decode_access_token
+
+from auth import (
+    get_password_hash, verify_password,
+    create_access_token, decode_access_token
+)
+
 from step_library import get_steps_for_issue, STEP_LIBRARY
 from classification_service import classify_complaint
 from pdf_service import generate_support_summary_pdf
 
+from rag_service import search_documents
+from local_rag import ask_local_rag
+
+
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
+
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+load_dotenv(ROOT_DIR / ".env")
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
-
-# Create the main app
-app = FastAPI()
-
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
-
-# Configure logging
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
+
 logger = logging.getLogger(__name__)
 
-# Dependency to get current user
-async def get_current_user(authorization: Optional[str] = Header(None)) -> str:
+
+# --------------------------------------------------
+# DATABASE CONNECTION
+# --------------------------------------------------
+
+mongo_url = os.environ.get("MONGO_URL")
+db_name = os.environ.get("DB_NAME")
+
+if not mongo_url:
+    raise RuntimeError("MONGO_URL environment variable is missing")
+
+if not db_name:
+    raise RuntimeError("DB_NAME environment variable is missing")
+
+client = AsyncIOMotorClient(mongo_url)
+db = client[db_name]
+
+
+# --------------------------------------------------
+# CREATE APP
+# --------------------------------------------------
+
+app = FastAPI()
+api_router = APIRouter(prefix="/api")
+
+
+# --------------------------------------------------
+# AUTHENTICATION
+# --------------------------------------------------
+
+async def get_current_user(
+    authorization: Optional[str] = Header(None)
+) -> str:
+
     if not authorization:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authorization header missing"
         )
-    
+
     try:
         scheme, token = authorization.split()
-        if scheme.lower() != 'bearer':
+
+        if scheme.lower() != "bearer":
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid authentication scheme"
             )
-        
+
         payload = decode_access_token(token)
         email = payload.get("sub")
+
         if not email:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid token"
             )
+
         return email
+
     except ValueError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authorization header format"
         )
 
-# Health check
+
+# --------------------------------------------------
+# HEALTH CHECK
+# --------------------------------------------------
+
 @api_router.get("/")
 async def root():
-    return {"message": "AidAssist API is running", "version": "1.0.0"}
+    return {
+        "message": "AidAssist API is running",
+        "version": "1.0.0"
+    }
+
+
 @app.get("/")
 async def health_check():
-    return {"status": "AidAssist backend is running"}
+    return {
+        "status": "AidAssist backend is running"
+    }
 
-# Auth Routes
+
+# --------------------------------------------------
+# SIGNUP
+# --------------------------------------------------
+
 @api_router.post("/auth/signup", response_model=TokenResponse)
 async def signup(user_data: UserCreate):
-    # Check if user exists
-    existing_user = await db.users.find_one({"email": user_data.email}, {"_id": 0})
+
+    existing_user = await db.users.find_one(
+        {"email": user_data.email},
+        {"_id": 0}
+    )
+
     if existing_user:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Email already registered"
         )
-    
-    # Hash password
+
     hashed_password = get_password_hash(user_data.password)
-    
-    # Create user document
+
     user_doc = {
         "email": user_data.email,
         "name": user_data.name,
@@ -106,127 +167,189 @@ async def signup(user_data: UserCreate):
         "hashed_password": hashed_password,
         "created_at": datetime.now(timezone.utc).isoformat()
     }
-    
+
     await db.users.insert_one(user_doc)
-    
-    # Create access token
-    access_token = create_access_token(data={"sub": user_data.email})
-    
+
+    access_token = create_access_token(
+        data={"sub": user_data.email}
+    )
+
     user_response = UserResponse(
         email=user_data.email,
         name=user_data.name,
         preferred_language=user_data.preferred_language
     )
-    
+
     return TokenResponse(
         access_token=access_token,
         token_type="bearer",
         user=user_response
     )
 
+
+# --------------------------------------------------
+# LOGIN
+# --------------------------------------------------
+
 @api_router.post("/auth/login", response_model=TokenResponse)
 async def login(credentials: UserLogin):
-    # Find user
-    user = await db.users.find_one({"email": credentials.email}, {"_id": 0})
+
+    user = await db.users.find_one(
+        {"email": credentials.email},
+        {"_id": 0}
+    )
+
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password"
         )
-    
-    # Verify password
-    if not verify_password(credentials.password, user['hashed_password']):
+
+    if not verify_password(
+        credentials.password,
+        user["hashed_password"]
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password"
         )
-    
-    # Create access token
-    access_token = create_access_token(data={"sub": credentials.email})
-    
-    user_response = UserResponse(
-        email=user['email'],
-        name=user['name'],
-        preferred_language=user['preferred_language']
+
+    access_token = create_access_token(
+        data={"sub": credentials.email}
     )
-    
+
+    user_response = UserResponse(
+        email=user["email"],
+        name=user["name"],
+        preferred_language=user["preferred_language"]
+    )
+
     return TokenResponse(
         access_token=access_token,
         token_type="bearer",
         user=user_response
     )
 
+
+# --------------------------------------------------
+# CURRENT USER
+# --------------------------------------------------
+
 @api_router.get("/auth/me", response_model=UserResponse)
-async def get_current_user_info(current_user: str = Depends(get_current_user)):
-    user = await db.users.find_one({"email": current_user}, {"_id": 0})
+async def get_current_user_info(
+    current_user: str = Depends(get_current_user)
+):
+
+    user = await db.users.find_one(
+        {"email": current_user},
+        {"_id": 0}
+    )
+
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found"
         )
-    
+
     return UserResponse(
-        email=user['email'],
-        name=user['name'],
-        preferred_language=user['preferred_language']
+        email=user["email"],
+        name=user["name"],
+        preferred_language=user["preferred_language"]
     )
 
-# Triage Routes
+
+# --------------------------------------------------
+# TRIAGE
+# --------------------------------------------------
+
 @api_router.post("/triage/submit", response_model=TriageResponse)
-async def submit_triage(triage: TriageSubmission, current_user: str = Depends(get_current_user)):
-    # Store triage data
+async def submit_triage(
+    triage: TriageSubmission,
+    current_user: str = Depends(get_current_user)
+):
+
     triage_doc = triage.model_dump()
-    triage_doc['user_email'] = current_user
-    triage_doc['created_at'] = datetime.now(timezone.utc).isoformat()
-    triage_doc['id'] = str(uuid.uuid4())
-    
+
+    triage_doc["user_email"] = current_user
+    triage_doc["created_at"] = datetime.now(timezone.utc).isoformat()
+    triage_doc["id"] = str(uuid.uuid4())
+
     await db.triage_submissions.insert_one(triage_doc)
-    
+
     return TriageResponse(
-        triage_id=triage_doc['id'],
+        triage_id=triage_doc["id"],
         message="Triage submitted successfully"
     )
 
-# Classification Routes
+
+# --------------------------------------------------
+# CLASSIFICATION
+# --------------------------------------------------
+
 @api_router.post("/classify", response_model=ClassificationResponse)
-async def classify_issue(request: ClassificationRequest, current_user: str = Depends(get_current_user)):
+async def classify_issue(
+    request: ClassificationRequest,
+    current_user: str = Depends(get_current_user)
+):
+
     try:
         result = await classify_complaint(
             complaint_text=request.complaint_text,
             triage_data=request.triage_data,
             language=request.language
         )
+
         return result
-    except Exception as e:
-        logger.error(f"Classification error: {str(e)}")
+
+    except Exception:
+        logger.exception("Classification error")
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to classify complaint"
         )
-# Local RAG Route
+
+
+# --------------------------------------------------
+# LOCAL RAG ROUTE
+# --------------------------------------------------
+
 @api_router.post("/rag/ask")
 async def ask_rag(
     question: str,
     current_user: str = Depends(get_current_user)
 ):
+
     try:
-        answer = ask_local_rag(question)
+        answer = await run_in_threadpool(
+            ask_local_rag,
+            question
+        )
 
         return {
             "question": question,
             "answer": answer
         }
 
-    except Exception as e:
-        logger.error(f"Local RAG error: {str(e)}")
+    except Exception:
+        logger.exception("Local RAG error")
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to generate RAG answer"
         )
 
-# Session Routes
+
+# --------------------------------------------------
+# CREATE SESSION
+# --------------------------------------------------
+
 @api_router.post("/session/create")
-async def create_session(session_data: SessionCreate, current_user: str = Depends(get_current_user)):
+async def create_session(
+    session_data: SessionCreate,
+    current_user: str = Depends(get_current_user)
+):
+
     session_doc = {
         "id": str(uuid.uuid4()),
         "user_email": current_user,
@@ -239,47 +362,97 @@ async def create_session(session_data: SessionCreate, current_user: str = Depend
         "created_at": datetime.now(timezone.utc).isoformat(),
         "updated_at": datetime.now(timezone.utc).isoformat()
     }
-    
-    await db.sessions.insert_one(session_doc)
-    
-    return {"session_id": session_doc["id"], "message": "Session created successfully"}
 
-@api_router.get("/session/{session_id}/current-step", response_model=StepResponse)
-async def get_current_step(session_id: str, current_user: str = Depends(get_current_user)):
+    await db.sessions.insert_one(session_doc)
+
+    return {
+        "session_id": session_doc["id"],
+        "message": "Session created successfully"
+    }
+
+
+# --------------------------------------------------
+# GET CURRENT TROUBLESHOOTING STEP
+# --------------------------------------------------
+
+@api_router.get(
+    "/session/{session_id}/current-step",
+    response_model=StepResponse
+)
+async def get_current_step(
+    session_id: str,
+    current_user: str = Depends(get_current_user)
+):
+
     session = await db.sessions.find_one(
-        {"id": session_id, "user_email": current_user},
+        {
+            "id": session_id,
+            "user_email": current_user
+        },
         {"_id": 0}
     )
-    print(">>> get_current_step API called")
-    print("Session ID:", session_id)
 
     if not session:
-         raise HTTPException(
-    status_code=status.HTTP_404_NOT_FOUND,
-             detail="Session not found"
-    )
-
-    issue_category = session["classification_result"]["issue_category"]
-    print("Issue:", issue_category)
-
-    rag_query = f"hearing aid {issue_category} troubleshooting user guide"
-    print("RAG Query:", rag_query)
-
-    rag_results = search_documents(rag_query)
-    print("RAG Results Count:", len(rag_results))
-
-    steps = get_steps_for_issue(issue_category)
-
-    if rag_results:
-        print("RAG Result:")
-        print(rag_results[0].page_content)
-
-        steps[0]["instructions"]["en"] += (
-            "\n\n📖 User Guide Information:\n\n"
-            + rag_results[0].page_content
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Session not found"
         )
 
-    current_step_index = session.get("current_step_index", 0)
+    issue_category = session["classification_result"]["issue_category"]
+
+    logger.info("Current step requested for session: %s", session_id)
+    logger.info("Issue category: %s", issue_category)
+
+    # Get a separate copy so RAG text does not accumulate
+    # in the original step library.
+    steps = deepcopy(get_steps_for_issue(issue_category))
+
+    if not steps:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No troubleshooting steps found"
+        )
+
+    # RAG retrieval - optional.
+    # If RAG fails, normal troubleshooting continues.
+    rag_query = (
+        f"hearing aid {issue_category} "
+        "troubleshooting user guide"
+    )
+
+    try:
+        logger.info("Starting RAG search: %s", rag_query)
+
+        rag_results = await run_in_threadpool(
+            search_documents,
+            rag_query
+        )
+
+        logger.info(
+            "RAG results count: %s",
+            len(rag_results)
+        )
+
+        if rag_results:
+            rag_content = rag_results[0].page_content
+
+            logger.info("RAG information retrieved successfully")
+
+            if "en" in steps[0].get("instructions", {}):
+                steps[0]["instructions"]["en"] += (
+                    "\n\nUser Guide Information:\n\n"
+                    + rag_content
+                )
+
+    except Exception:
+        logger.exception(
+            "RAG search failed. Continuing without RAG information."
+        )
+
+    current_step_index = session.get(
+        "current_step_index",
+        0
+    )
 
     if current_step_index >= len(steps):
         raise HTTPException(
@@ -291,54 +464,72 @@ async def get_current_step(session_id: str, current_user: str = Depends(get_curr
 
     return StepResponse(
         current_step=Step(**current_step_data),
-        progress=(current_step_index + 1) / len(steps) * 100,
+        progress=(
+            (current_step_index + 1) / len(steps)
+        ) * 100,
         total_steps=len(steps),
         current_step_number=current_step_index + 1,
-        is_last_step=(current_step_index == len(steps) - 1)
+        is_last_step=(
+            current_step_index == len(steps) - 1
+        )
     )
 
+
+# --------------------------------------------------
+# UPDATE STEP
+# --------------------------------------------------
+
 @api_router.post("/session/{session_id}/update-step")
-async def update_step(session_id: str, step_update: SessionUpdate, current_user: str = Depends(get_current_user)):
-    session = await db.sessions.find_one({"id": session_id, "user_email": current_user}, {"_id": 0})
+async def update_step(
+    session_id: str,
+    step_update: SessionUpdate,
+    current_user: str = Depends(get_current_user)
+):
+
+    session = await db.sessions.find_one(
+        {
+            "id": session_id,
+            "user_email": current_user
+        },
+        {"_id": 0}
+    )
+
     if not session:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Session not found"
         )
-    
-    #Add step to attempted steps
+
     step_record = {
         "step_id": step_update.step_id,
         "action": step_update.action,
         "outcome": step_update.outcome,
         "timestamp": datetime.now(timezone.utc).isoformat()
     }
-    
-    steps_attempted = session.get('steps_attempted', [])
-    steps_attempted.append(step_record)
-    
-    # Update status based on action
-    new_status = session['status']
-    current_step_index = session.get('current_step_index', 0)
 
-    issue_category = session['classification_result']['issue_category']
+    steps_attempted = session.get("steps_attempted", [])
+    steps_attempted.append(step_record)
+
+    new_status = session["status"]
+    current_step_index = session.get("current_step_index", 0)
+
+    issue_category = session["classification_result"]["issue_category"]
     steps = get_steps_for_issue(issue_category)
 
     if step_update.action == "FIXED":
-       new_status = "resolved"
+        new_status = "resolved"
 
     elif step_update.action == "CONTINUE":
         current_step_index += 1
 
         if current_step_index >= len(steps):
-           new_status = "escalated"
-        # Check if this was the last step (ESCALATE)
-        
-        
-    
-    # Update session
+            new_status = "escalated"
+
     await db.sessions.update_one(
-        {"id": session_id},
+        {
+            "id": session_id,
+            "user_email": current_user
+        },
         {
             "$set": {
                 "steps_attempted": steps_attempted,
@@ -348,74 +539,135 @@ async def update_step(session_id: str, step_update: SessionUpdate, current_user:
             }
         }
     )
-    
+
     return {
         "message": "Step updated successfully",
         "status": new_status,
-        "next_step_available": current_step_index < len(steps) and new_status == "in_progress"
+        "next_step_available": (
+            current_step_index < len(steps)
+            and new_status == "in_progress"
+        )
     }
 
-@api_router.get("/session/history", response_model=SessionHistoryResponse)
-async def get_session_history(current_user: str = Depends(get_current_user)):
+
+# --------------------------------------------------
+# SESSION HISTORY
+# --------------------------------------------------
+
+@api_router.get(
+    "/session/history",
+    response_model=SessionHistoryResponse
+)
+async def get_session_history(
+    current_user: str = Depends(get_current_user)
+):
+
     sessions = await db.sessions.find(
         {"user_email": current_user},
         {"_id": 0}
     ).sort("created_at", -1).to_list(100)
-    
-    session_responses = [SessionResponse(**session) for session in sessions]
-    
+
+    session_responses = [
+        SessionResponse(**session)
+        for session in sessions
+    ]
+
     return SessionHistoryResponse(
         sessions=session_responses,
         total=len(session_responses)
     )
 
-@api_router.get("/session/{session_id}", response_model=SessionResponse)
-async def get_session(session_id: str, current_user: str = Depends(get_current_user)):
-    session = await db.sessions.find_one({"id": session_id, "user_email": current_user}, {"_id": 0})
-    if not session:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Session not found"
-        )
-    
-    return SessionResponse(**session)
 
-# PDF Generation Route
-@api_router.post("/support-summary/generate")
-async def generate_support_summary(request: SupportSummaryRequest, current_user: str = Depends(get_current_user)):
-    # Get session data
+# --------------------------------------------------
+# GET SINGLE SESSION
+# --------------------------------------------------
+
+@api_router.get(
+    "/session/{session_id}",
+    response_model=SessionResponse
+)
+async def get_session(
+    session_id: str,
+    current_user: str = Depends(get_current_user)
+):
+
     session = await db.sessions.find_one(
-        {"id": request.session_id, "user_email": current_user},
+        {
+            "id": session_id,
+            "user_email": current_user
+        },
         {"_id": 0}
     )
-    
+
     if not session:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Session not found"
         )
-    
+
+    return SessionResponse(**session)
+
+
+# --------------------------------------------------
+# GENERATE SUPPORT SUMMARY PDF
+# --------------------------------------------------
+
+@api_router.post("/support-summary/generate")
+async def generate_support_summary(
+    request: SupportSummaryRequest,
+    current_user: str = Depends(get_current_user)
+):
+
+    session = await db.sessions.find_one(
+        {
+            "id": request.session_id,
+            "user_email": current_user
+        },
+        {"_id": 0}
+    )
+
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Session not found"
+        )
+
     try:
-        # Generate PDF
-        pdf_bytes = generate_support_summary_pdf(session, request.language)
-        
-        # Return PDF as response
+        pdf_bytes = generate_support_summary_pdf(
+            session,
+            request.language
+        )
+
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
             headers={
-                "Content-Disposition": f"attachment; filename=aidassist_summary_{request.session_id}.pdf"
+                "Content-Disposition": (
+                    "attachment; "
+                    f"filename=aidassist_summary_{request.session_id}.pdf"
+                )
             }
         )
-    except Exception as e:
-        logger.error(f"PDF generation error: {str(e)}")
+
+    except Exception:
+        logger.exception("PDF generation error")
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to generate PDF"
         )
 
-# Include the router in the main app
+
+# --------------------------------------------------
+# INCLUDE ROUTER
+# --------------------------------------------------
+
 app.include_router(api_router)
+
+
+# --------------------------------------------------
+# CORS
+# --------------------------------------------------
 
 app.add_middleware(
     CORSMiddleware,
@@ -427,6 +679,12 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# --------------------------------------------------
+# SHUTDOWN
+# --------------------------------------------------
+
 @app.on_event("shutdown")
 async def shutdown_db_client():
     client.close()
